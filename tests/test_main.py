@@ -210,6 +210,66 @@ class DiscordAndRunTests(unittest.TestCase):
             self.assertIn("2026-12-21", payload["content"])
             self.assertEqual(payload["embeds"][0]["url"], "https://x.com/openai/status/999")
 
+    @patch("main.time.sleep")
+    @patch("main.summarize", return_value="summary")
+    @patch("main._post_discord_webhook")
+    @patch("main.build_session")
+    def test_retry_sends_only_unconfirmed_chunks(
+        self, build_session: MagicMock, post: MagicMock, summarize: MagicMock, sleep: MagicMock
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_config(Path(tmp) / "state.json", tweet_limit=11)
+            main.save_sent_ids(cfg.state_file, [], ["previous"])
+            tweets = [
+                {"id": str(i), "full_text": "test", "user": {"username": "alice"}}
+                for i in range(11)
+            ]
+            session = build_session.return_value.__enter__.return_value
+            session.post.return_value = _mock_response(200, {"tweets": tweets})
+            post.side_effect = [None, requests.HTTPError("second chunk"), None]
+
+            with self.assertRaises(requests.HTTPError):
+                main.run(cfg)
+            self.assertEqual(main.load_sent_ids(cfg.state_file), ["previous", *map(str, range(8))])
+            self.assertEqual(main.run(cfg), 3)
+            retry = post.call_args.args[1]["embeds"]
+            self.assertEqual([e["url"].split("/")[-1] for e in retry], ["8", "9", "10"])
+            self.assertEqual(main.load_sent_ids(cfg.state_file), ["previous", *map(str, range(11))])
+
+    @patch("main.time.sleep")
+    @patch("main.summarize", return_value="x" * 2000)
+    @patch("main._post_discord_webhook")
+    @patch("main.search_tweets")
+    def test_character_limit_and_missing_id_preserve_chunk_boundaries(
+        self, search: MagicMock, post: MagicMock, summarize: MagicMock, sleep: MagicMock
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_config(Path(tmp) / "state.json")
+            search.return_value = [{"id": i} for i in (None, 2, 3, 4)]
+            post.side_effect = [None, requests.HTTPError("second chunk")]
+            with self.assertRaises(requests.HTTPError):
+                main.run(cfg)
+            self.assertEqual(len(post.call_args_list[0].args[1]["embeds"]), 2)
+            self.assertEqual(main.load_sent_ids(cfg.state_file), ["2"])
+
+    @patch("main._post_discord_webhook")
+    @patch("main.search_tweets", return_value=[{"id": "abc"}])
+    def test_dry_run_never_checkpoints(self, search: MagicMock, post: MagicMock) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_config(Path(tmp) / "state.json", dry_run=True)
+            self.assertEqual(main.run(cfg), 1)
+            post.assert_not_called()
+            self.assertFalse(cfg.state_file.exists())
+
+    def test_failed_state_write_keeps_previous_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "sent.json"
+            main.save_sent_ids(state, [], ["first"])
+            with patch.object(Path, "replace", side_effect=OSError("write failed")):
+                with self.assertRaises(OSError):
+                    main.save_sent_ids(state, ["first"], ["second"])
+            self.assertEqual(main.load_sent_ids(state), ["first"])
+
     def test_state_persistence_and_corruption_recovery(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state_file = Path(tmp) / ".cache" / "sent.json"

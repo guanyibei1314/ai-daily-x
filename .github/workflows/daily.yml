@@ -34,11 +34,12 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Restore and save sent tweet history
-        uses: actions/cache@v6
+      - name: Restore sent tweet history
+        id: history
+        uses: actions/cache/restore@v6
         with:
           path: .cache/sent_tweet_ids.json
-          key: sent-tweets-${{ github.run_id }}
+          key: sent-tweets-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             sent-tweets-
 
@@ -49,3 +50,10 @@ jobs:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
           DRY_RUN: ${{ inputs.dry_run || false }}
         run: python main.py
+
+      - name: Save confirmed tweets even if a later chunk failed
+        if: ${{ !cancelled() && steps.history.outcome == 'success' && !inputs.dry_run && hashFiles('.cache/sent_tweet_ids.json') != '' }}
+        uses: actions/cache/save@v6
+        with:
+          path: .cache/sent_tweet_ids.json
+          key: ${{ steps.history.outputs.cache-primary-key }}
