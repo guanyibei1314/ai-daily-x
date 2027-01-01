@@ -9,6 +9,8 @@
 3. 使用 DeepSeek（默认模型 `deepseek-flash`）生成 1–2 句客观中文摘要；单条摘要失败时自动降级为原推截断文本，不影响整批推送。
 4. 按 Discord Embed 数量与总字符限制分批发送至 Discord Webhook，使用北京时间日期并禁用 `@everyone` / `@here` 提及。
 
+每批推送收到成功响应后，立即保存该批的推文 ID。后续批次失败时，工作流仍会尝试保存已确认的记录。再次运行时会跳过这些 ID。若请求结果未知、流程被中止、缓存丢失或推文缺少 ID，仍可能出现重复推送。
+
 ## GitHub Actions 配置
 
 在仓库 **Settings → Secrets and variables → Actions** 中配置以下 Secrets：

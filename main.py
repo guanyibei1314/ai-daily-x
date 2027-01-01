@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -162,7 +163,11 @@ def save_sent_ids(state_file: Path, existing_ids: list[str], new_ids: list[str])
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "sent_ids": trimmed,
     }
-    state_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    # Replace on the same filesystem so an interrupted write leaves the previous state intact.
+    with tempfile.TemporaryDirectory(dir=state_file.parent) as tmp:
+        staged = Path(tmp) / state_file.name
+        staged.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        staged.replace(state_file)
 
 
 def build_search_query(config: Config, now_utc: datetime | None = None) -> str:
@@ -372,6 +377,8 @@ def send_to_discord(
     config: Config,
     tweets: list[dict[str, Any]],
     now_utc: datetime | None = None,
+    *,
+    existing_ids: list[str] | None = None,
 ) -> int:
     embeds = build_embeds(session, config, tweets)
     chunks = chunk_embeds(embeds)
@@ -380,6 +387,8 @@ def send_to_discord(
     )
 
     total_chunks = len(chunks)
+    offset = 0
+    confirmed_ids: list[str] = []
     for idx, chunk in enumerate(chunks, 1):
         suffix = f"（{idx}/{total_chunks}）" if total_chunks > 1 else ""
         payload = {
@@ -397,6 +406,12 @@ def send_to_discord(
             continue
 
         _post_discord_webhook(config.discord_webhook, payload, timeout=config.request_timeout)
+        if existing_ids is not None:
+            # build_embeds preserves order, including tweets without an ID.
+            delivered = tweets[offset : offset + len(chunk)]
+            offset += len(chunk)
+            confirmed_ids.extend(str(t["id"]) for t in delivered if t.get("id") is not None)
+            save_sent_ids(config.state_file, existing_ids, confirmed_ids)
         if idx < total_chunks:
             time.sleep(1.0)
 
@@ -414,11 +429,7 @@ def run(config: Config | None = None) -> int:
             logger.info("No new tweets found")
             return 0
 
-        sent_count = send_to_discord(session, cfg, tweets, now_utc=now_utc)
-
-    if not cfg.dry_run:
-        new_ids = [str(t["id"]) for t in tweets if t.get("id") is not None]
-        save_sent_ids(cfg.state_file, existing_ids, new_ids)
+        sent_count = send_to_discord(session, cfg, tweets, now_utc=now_utc, existing_ids=existing_ids)
 
     logger.info("Successfully sent %d tweets", sent_count)
     return sent_count
